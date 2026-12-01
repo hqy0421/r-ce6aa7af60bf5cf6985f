@@ -1,0 +1,46 @@
+{
+  "server_id": "leasecanvas-lab-a",
+  "listen": "127.0.0.1:6767",
+  "journal_path": "var/leases.lcj",
+  "offer_seconds": 30,
+  "sweep_milliseconds": 250,
+  "pools": {
+    "generation": 3,
+    "pools": [
+      {
+        "id": "lab-v4",
+        "family": "ipv4",
+        "subnet": "10.44.0.0/24",
+        "start": "10.44.0.10",
+        "end": "10.44.0.200",
+        "default_lease_seconds": 3600,
+        "minimum_lease_seconds": 60,
+        "maximum_lease_seconds": 86400,
+        "reservations": {
+          "4:02:00:00:00:00:99:eth0": "10.44.0.99"
+        },
+        "excluded": ["10.44.0.100"]
+      },
+      {
+        "id": "rack-seven-v4",
+        "family": "ipv4",
+        "subnet": "10.55.7.0/24",
+        "start": "10.55.7.10",
+        "end": "10.55.7.200",
+        "relay_circuit": "rack-7",
+        "default_lease_seconds": 1800,
+        "minimum_lease_seconds": 60,
+        "maximum_lease_seconds": 43200
+      },
+      {
+        "id": "lab-v6-pd",
+        "family": "ipv6-pd",
+        "subnet": "2001:db8:4400::/48",
+        "delegated_bits": 56,
+        "default_lease_seconds": 7200,
+        "minimum_lease_seconds": 300,
+        "maximum_lease_seconds": 172800
+      }
+    ]
+  }
+}

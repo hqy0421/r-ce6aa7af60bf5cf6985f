@@ -1,0 +1,3 @@
+{"client_id":"legacy-a","binding_id":"eth0","family":"ipv4","pool_id":"lab-v4","resource":"10.44.0.41","acquired_unix":1795968000,"t1_seconds":1800,"t2_seconds":3150,"lease_seconds":3600}
+{"client_id":"legacy-relay","binding_id":"uplink","family":"ipv4","pool_id":"rack-seven-v4","resource":"10.55.7.88","acquired_unix":1795968060,"t1_seconds":900,"t2_seconds":1575,"lease_seconds":1800,"relay_link":"10.55.7.1"}
+{"client_id":"legacy-pd","binding_id":"wan0","family":"ipv6-pd","pool_id":"lab-v6-pd","resource":"2001:db8:4400:2a00::/56","acquired_unix":1795968120,"t1_seconds":3600,"t2_seconds":6300,"lease_seconds":7200}
