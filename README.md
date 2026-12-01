@@ -20,6 +20,7 @@ Go 1.23 or newer is sufficient; the module has no third-party dependencies.
 go test ./...
 go run ./cmd/leasecanvas demo
 go run ./cmd/leasecanvas fault-demo
+go run ./cmd/leasecanvas handoff-demo
 go run ./cmd/leasecanvas serve -config config/example.json
 ```
 
@@ -44,12 +45,49 @@ go run ./cmd/leasecanvas inspect -journal var/migrated.lcj
 
 The destination must not already exist, which prevents an accidental second migration from duplicating live bindings.
 
+## Scheduled address handoff
+
+A fixed resource can be reassigned from one client (the donor, A) to another
+(the recipient, B) behind an absolute cutover deadline. The boundary is a
+durable plan, not an in-memory flag, so reopen replays the exact same rules:
+
+- The deadline may never precede an expiry the donor has already been promised.
+- Until the deadline the donor keeps renewing, but every renewal is capped so
+  the new expiry never crosses the boundary; the first capped renewal arms the
+  plan (`scheduled -> armed`).
+- Neither the recipient nor any other device can occupy the resource while the
+  plan is live. An explicit request for the protected resource is NAKed rather
+  than silently redirected to another address.
+- After a lawful donor release, or once the deadline is reached, only the
+  recipient may claim the resource; activating the recipient lease completes
+  the plan (`armed -> completed`).
+- A stale donor confirmation or late release cannot revoke the recipient's
+  lease, and a plan can be cancelled by the operator before completion.
+
+Plans persist as `handoff-applied` journal frames alongside lease frames and
+are included in snapshots. Operator tooling works against a stopped server's
+journal:
+
+```bash
+go run ./cmd/leasecanvas handoff schedule -config config/example.json \
+  -pool lab-v4 -resource 10.44.0.15 -to 4:client-b:eth0 -deadline 2030-01-01T00:00:00Z
+go run ./cmd/leasecanvas handoff list -config config/example.json
+go run ./cmd/leasecanvas handoff cancel -config config/example.json -id handoff-xxxxxxxxxxxx
+go run ./cmd/leasecanvas handoff-demo
+```
+
+`handoff-demo` scripts the entire lifecycle with a deterministic clock,
+including the refused early boundary, renewal caps, pre-deadline NAKs,
+post-deadline recipient takeover, the rejected stale donor release, and a
+reopen proving the boundary survived journal replay.
+
 ## Production packages
 
 - `internal/wire`: bounded binary codec, identities, relay hops, CRC.
 - `internal/pools`: IPv4 ranges, IPv6 prefix delegation, reservations, exclusions, ownership.
 - `internal/relay`: hop validation, longest-prefix and circuit-aware pool selection.
 - `internal/leases`: lease generations, uniqueness indexes, offers and terminal transitions.
+- `internal/handoff`: scheduled-transfer plan state machine and allocation/renewal boundary rules.
 - `internal/renew`: T1/T2/rebind decisions and absolute-expiry selection.
 - `internal/journal`: durable framed events, recovery, legacy reader and fault injection.
 - `internal/server`: journal-before-reply orchestration, UDP concurrency and sweeper.

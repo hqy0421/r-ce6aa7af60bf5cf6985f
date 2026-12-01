@@ -10,7 +10,7 @@ import (
 func (s *Service) Snapshot() journal.Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return journal.Snapshot{Version: 2, CreatedAt: s.clock.Now(), LastSequence: s.log.NextSequence() - 1, Leases: s.leases.Snapshot(), Pools: s.pools.Snapshot()}
+	return journal.Snapshot{Version: 2, CreatedAt: s.clock.Now(), LastSequence: s.log.NextSequence() - 1, Leases: s.leases.Snapshot(), Handoffs: s.handoffs.List(), Pools: s.pools.Snapshot()}
 }
 func (s *Service) SaveSnapshot(path string) (journal.Verification, error) {
 	snapshot := s.Snapshot()

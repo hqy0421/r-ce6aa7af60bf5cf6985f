@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
+	"leasecanvas/internal/handoff"
 	"leasecanvas/internal/journal"
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
@@ -75,13 +77,14 @@ type Audit struct {
 }
 
 type Service struct {
-	mu     sync.Mutex
-	cfg    Config
-	clock  Clock
-	pools  *pools.Manager
-	leases *leases.Store
-	log    *journal.Log
-	audit  io.Writer
+	mu       sync.Mutex
+	cfg      Config
+	clock    Clock
+	pools    *pools.Manager
+	leases   *leases.Store
+	handoffs *handoff.Registry
+	log      *journal.Log
+	audit    io.Writer
 }
 
 func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResult, error) {
@@ -99,12 +102,22 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 	if err != nil {
 		return nil, scan, err
 	}
-	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), log: log, audit: audit}
+	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), handoffs: handoff.NewRegistry(), log: log, audit: audit}
 	for _, event := range scan.Events {
-		if event.Kind == journal.LeaseApplied && event.Lease != nil {
-			if err := s.leases.Apply(*event.Lease); err != nil {
-				log.Close()
-				return nil, scan, fmt.Errorf("server: replay event %d: %w", event.Sequence, err)
+		switch event.Kind {
+		case journal.LeaseApplied:
+			if event.Lease != nil {
+				if err := s.leases.Apply(*event.Lease); err != nil {
+					log.Close()
+					return nil, scan, fmt.Errorf("server: replay event %d: %w", event.Sequence, err)
+				}
+			}
+		case journal.HandoffApplied:
+			if event.Handoff != nil {
+				if err := s.handoffs.Apply(*event.Handoff); err != nil {
+					log.Close()
+					return nil, scan, fmt.Errorf("server: replay handoff event %d: %w", event.Sequence, err)
+				}
 			}
 		}
 	}
@@ -114,12 +127,17 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 			return nil, scan, fmt.Errorf("server: rebuild pool claim for %s: %w", l.ID, err)
 		}
 	}
+	if err := s.checkHandoffConsistency(clock.Now()); err != nil {
+		log.Close()
+		return nil, scan, err
+	}
 	return s, scan, nil
 }
 
 func (s *Service) Close() error                             { return s.log.Close() }
 func (s *Service) Store() *leases.Store                     { return s.leases }
 func (s *Service) Pools() *pools.Manager                    { return s.pools }
+func (s *Service) Handoffs() *handoff.Registry              { return s.handoffs }
 func (s *Service) SetJournalFault(point journal.FaultPoint) { s.log.SetFault(point) }
 
 func (s *Service) writeAudit(a Audit) {
@@ -130,6 +148,37 @@ func (s *Service) writeAudit(a Audit) {
 
 func (s *Service) appendLease(l leases.Lease) error {
 	return s.log.Append(journal.Event{Kind: journal.LeaseApplied, At: s.clock.Now(), Lease: &l})
+}
+
+func (s *Service) appendHandoff(p handoff.Plan) error {
+	return s.log.Append(journal.Event{Kind: journal.HandoffApplied, At: s.clock.Now(), Handoff: &p})
+}
+
+// checkHandoffConsistency verifies after replay that every live plan still
+// matches the lease reality: a donor lease crossing its own deadline would
+// mean the boundary was violated, and a recipient lease may only exist once
+// the boundary has been reached.
+func (s *Service) checkHandoffConsistency(now time.Time) error {
+	for _, p := range s.handoffs.List() {
+		if !p.LiveAt(now) {
+			continue
+		}
+		if l, ok := s.leases.ByResource(p.PoolID, p.Resource); ok && l.Occupies(now) {
+			switch {
+			case strings.EqualFold(l.Identity, p.To):
+				if !p.PastDeadline(now) {
+					return fmt.Errorf("server: handoff %s recipient occupies %s before the deadline", p.ID, p.Resource)
+				}
+			case strings.EqualFold(l.Identity, p.From):
+				if l.ExpiresAt.After(p.Deadline) {
+					return fmt.Errorf("server: handoff %s donor lease expiry %s crosses deadline %s", p.ID, l.ExpiresAt, p.Deadline)
+				}
+			default:
+				return fmt.Errorf("server: handoff %s resource held by third party %s", p.ID, l.Identity)
+			}
+		}
+	}
+	return nil
 }
 
 func relaySource(addr net.Addr) netip.Addr {
@@ -176,6 +225,9 @@ func (s *Service) Handle(m wire.Message, source netip.Addr) (wire.Message, error
 
 func (s *Service) discover(m wire.Message, identity string, source netip.Addr, now time.Time) (wire.Message, error) {
 	if current, ok := s.leases.ByIdentity(identity); ok && current.State == leases.Active && now.Before(current.ExpiresAt) {
+		if d := s.handoffs.CanOccupy(current.PoolID, current.Resource, identity, now); !d.Allowed {
+			return s.nak(m, errors.New(d.Reason)), nil
+		}
 		r := wire.Reply(m, wire.Offer)
 		s.fillReply(&r, current, now)
 		return r, nil
@@ -184,9 +236,29 @@ func (s *Service) discover(m wire.Message, identity string, source netip.Addr, n
 	if err != nil {
 		return s.nak(m, err), nil
 	}
+	// Evaluate the handoff boundary before pool allocation when the client
+	// names a resource. Candidate otherwise degrades a blocked explicit
+	// request into a different free address, which would silently bypass the
+	// transfer guard and hand the client an address it never asked for.
+	if m.Requested != "" {
+		p, ok := s.pools.Pool(selection.Pool.ID)
+		if !ok {
+			return s.nak(m, fmt.Errorf("server: unknown pool %s", selection.Pool.ID)), nil
+		}
+		canonical, err := p.CanonicalResource(m.Requested)
+		if err != nil {
+			return s.nak(m, err), nil
+		}
+		if d := s.handoffs.CanOccupy(selection.Pool.ID, canonical, identity, now); !d.Allowed {
+			return s.nak(m, errors.New(d.Reason)), nil
+		}
+	}
 	resource, err := s.pools.Candidate(selection.Pool.ID, identity, m.Requested)
 	if err != nil {
 		return s.nak(m, err), nil
+	}
+	if d := s.handoffs.CanOccupy(selection.Pool.ID, resource, identity, now); !d.Allowed {
+		return s.nak(m, errors.New(d.Reason)), nil
 	}
 	offer, err := s.leases.BuildOffer(identity, m.ClientID, m.BindingID, m.Family.String(), selection.Pool.ID, resource, s.pools.Generation(), m.TransactionID, selection.Binding, now, time.Duration(s.cfg.OfferSeconds)*time.Second)
 	if err != nil {
@@ -210,6 +282,9 @@ func (s *Service) discover(m wire.Message, identity string, source netip.Addr, n
 func (s *Service) request(m wire.Message, identity string, now time.Time) (wire.Message, error) {
 	if m.OfferToken == "" {
 		if current, ok := s.leases.ByIdentity(identity); ok && current.State == leases.Active && now.Before(current.ExpiresAt) && (m.Requested == "" || m.Requested == current.Resource) {
+			if d := s.handoffs.CanOccupy(current.PoolID, current.Resource, identity, now); !d.Allowed {
+				return s.nak(m, errors.New(d.Reason)), nil
+			}
 			r := wire.Reply(m, wire.Ack)
 			s.fillReply(&r, current, now)
 			return r, nil
@@ -226,6 +301,9 @@ func (s *Service) request(m wire.Message, identity string, now time.Time) (wire.
 	if m.Requested != "" && m.Requested != offer.Resource {
 		return s.nak(m, errors.New("requested resource differs from offer")), nil
 	}
+	if d := s.handoffs.CanOccupy(offer.PoolID, offer.Resource, identity, now); !d.Allowed {
+		return s.nak(m, errors.New(d.Reason)), nil
+	}
 	p, _ := s.pools.Pool(offer.PoolID)
 	duration := time.Duration(p.ClampLease(int64(m.LeaseSeconds))) * time.Second
 	active, err := leases.Activate(offer, m.OfferToken, m.TransactionID, now, duration)
@@ -240,6 +318,19 @@ func (s *Service) request(m wire.Message, identity string, now time.Time) (wire.
 	}
 	if err := s.leases.Apply(active); err != nil {
 		return wire.Message{}, err
+	}
+	if plan, ok := s.handoffs.LiveForResource(active.PoolID, active.Resource); ok && strings.EqualFold(identity, plan.To) {
+		done, err := handoff.MarkCompleted(plan, now, "recipient activated lease")
+		if err != nil {
+			return wire.Message{}, err
+		}
+		if err := s.appendHandoff(done); err != nil {
+			return s.nak(m, fmt.Errorf("durable handoff completion failed: %w", err)), nil
+		}
+		if err := s.handoffs.Apply(done); err != nil {
+			return wire.Message{}, err
+		}
+		s.writeAudit(Audit{Type: "HANDOFF", Outcome: "completed", LeaseID: active.ID, Resource: active.Resource, Detail: done.ID})
 	}
 	r := wire.Reply(m, wire.Ack)
 	s.fillReply(&r, active, now)
@@ -264,6 +355,29 @@ func (s *Service) renew(m wire.Message, identity string, intent renew.Intent, no
 		return wire.Message{}, fmt.Errorf("server: lease references missing pool %s", current.PoolID)
 	}
 	duration := time.Duration(p.ClampLease(int64(m.LeaseSeconds))) * time.Second
+	// A live handoff on this resource pins the donor's renewal to the
+	// cutover deadline and arms the plan on first contact. The deadline can
+	// never shorten an expiry the donor has already been promised.
+	if plan, live := s.handoffs.LiveForResource(current.PoolID, current.Resource); live {
+		capped, _, shouldArm, capErr := s.handoffs.CapRenewal(current.PoolID, current.Resource, identity, now, duration, current.ExpiresAt)
+		if capErr != nil {
+			return s.nak(m, capErr), nil
+		}
+		if shouldArm {
+			armed, armErr := handoff.MarkArmed(plan, now)
+			if armErr != nil {
+				return wire.Message{}, armErr
+			}
+			if err := s.appendHandoff(armed); err != nil {
+				return s.nak(m, fmt.Errorf("durable handoff arming failed: %w", err)), nil
+			}
+			if err := s.handoffs.Apply(armed); err != nil {
+				return wire.Message{}, err
+			}
+			s.writeAudit(Audit{Type: "HANDOFF", Outcome: "armed", LeaseID: current.ID, Resource: current.Resource, Detail: armed.ID})
+		}
+		duration = capped
+	}
 	next, err := leases.RenewLease(current, now, duration, string(intent))
 	if err != nil {
 		return s.nak(m, err), nil
@@ -303,6 +417,13 @@ func (s *Service) terminal(m wire.Message, identity string, state leases.State, 
 	}
 	if err := s.leases.Apply(next); err != nil {
 		return wire.Message{}, err
+	}
+	// A lawful donor release before the boundary leaves the plan live: only
+	// the recipient may now claim. A late release cannot reach this point for
+	// a recipient-owned resource because identities differ and the lease
+	// store indexes one occupying lease per resource.
+	if plan, live := s.handoffs.LiveForResource(current.PoolID, current.Resource); live && strings.EqualFold(identity, plan.From) {
+		s.writeAudit(Audit{Type: "HANDOFF", Outcome: "donor-released", LeaseID: next.ID, Resource: current.Resource, Detail: plan.ID})
 	}
 	r := wire.Reply(m, wire.Ack)
 	r.ServerID = s.cfg.ServerID

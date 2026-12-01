@@ -41,12 +41,16 @@ func run(args []string, out, errOut io.Writer) error {
 		return inspect(args[1:], out, errOut)
 	case "state":
 		return state(args[1:], out, errOut)
+	case "handoff":
+		return handoff(args[1:], out, errOut)
 	case "migrate-v1":
 		return migrateV1(args[1:], out, errOut)
 	case "demo":
 		return demo(args[1:], out, errOut)
 	case "fault-demo":
 		return faultDemo(args[1:], out, errOut)
+	case "handoff-demo":
+		return handoffDemo(args[1:], out, errOut)
 	case "help", "-h", "--help":
 		return usage(out)
 	default:
@@ -55,7 +59,7 @@ func run(args []string, out, errOut io.Writer) error {
 }
 
 func usage(w io.Writer) error {
-	fmt.Fprintln(w, "leasecanvas serve|client|inspect|state|migrate-v1|demo|fault-demo")
+	fmt.Fprintln(w, "leasecanvas serve|client|inspect|state|migrate-v1|demo|fault-demo|handoff-demo")
 	return nil
 }
 
@@ -216,7 +220,68 @@ func state(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	defer svc.Close()
-	return writeJSON(out, map[string]any{"recovery": scan, "leases": svc.Store().List(), "pools": svc.Pools().Snapshot()})
+	return writeJSON(out, map[string]any{"recovery": scan, "leases": svc.Store().List(), "handoffs": svc.ListHandoffs(), "pools": svc.Pools().Snapshot()})
+}
+
+// handoff manages scheduled transfers against a stopped server's journal:
+//
+//	leasecanvas handoff schedule -config ... -pool p -resource 10.0.0.10 -to 4:b:eth0 -deadline 2026-12-01T12:00:00Z
+//	leasecanvas handoff cancel   -config ... -id handoff-xxxx
+//	leasecanvas handoff list     -config ...
+func handoff(args []string, out, errOut io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("handoff requires schedule|cancel|list")
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("handoff-"+action, flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	config := fs.String("config", "config/example.json", "server configuration")
+	poolID := fs.String("pool", "", "pool id (schedule)")
+	resource := fs.String("resource", "", "address or prefix (schedule)")
+	to := fs.String("to", "", "recipient canonical identity, e.g. 4:client-b:eth0 (schedule)")
+	deadlineRaw := fs.String("deadline", "", "absolute cutover time RFC3339 (schedule)")
+	id := fs.String("id", "", "plan id (cancel)")
+	reason := fs.String("reason", "", "operator note")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	cfg, err := server.LoadConfig(*config)
+	if err != nil {
+		return err
+	}
+	svc, _, err := server.Open(cfg, server.RealClock{}, io.Discard)
+	if err != nil {
+		return err
+	}
+	defer svc.Close()
+	switch action {
+	case "list":
+		return writeJSON(out, svc.ListHandoffs())
+	case "schedule":
+		if *poolID == "" || *resource == "" || *to == "" || *deadlineRaw == "" {
+			return errors.New("schedule requires -pool, -resource, -to and -deadline")
+		}
+		deadline, err := time.Parse(time.RFC3339, *deadlineRaw)
+		if err != nil {
+			return fmt.Errorf("invalid deadline %q: %w", *deadlineRaw, err)
+		}
+		plan, err := svc.ScheduleHandoff(server.HandoffRequest{PoolID: *poolID, Resource: *resource, To: *to, Deadline: deadline, Reason: *reason})
+		if err != nil {
+			return err
+		}
+		return writeJSON(out, plan)
+	case "cancel":
+		if *id == "" {
+			return errors.New("cancel requires -id")
+		}
+		plan, err := svc.CancelHandoff(*id, *reason)
+		if err != nil {
+			return err
+		}
+		return writeJSON(out, plan)
+	default:
+		return fmt.Errorf("unknown handoff action %q", action)
+	}
 }
 
 func migrateV1(args []string, out, errOut io.Writer) error {

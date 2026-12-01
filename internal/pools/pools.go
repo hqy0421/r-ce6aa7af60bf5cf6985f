@@ -174,6 +174,12 @@ func (p *Pool) ClampLease(requested int64) int64 {
 	return requested
 }
 
+// CanonicalResource exposes the pool's address/prefix validation so callers
+// such as the handoff planner can normalize operator-supplied resources.
+func (p *Pool) CanonicalResource(resource string) (string, error) {
+	return p.canonicalResource(resource)
+}
+
 type Snapshot struct {
 	Generation uint64            `json:"generation"`
 	Used       map[string]string `json:"used"`

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"leasecanvas/internal/handoff"
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
 )
@@ -26,9 +27,10 @@ var frameMagic = [4]byte{'L', 'C', 'J', '2'}
 type EventKind string
 
 const (
-	LeaseApplied EventKind = "lease-applied"
-	PoolSnapshot EventKind = "pool-snapshot"
-	Checkpoint   EventKind = "checkpoint"
+	LeaseApplied   EventKind = "lease-applied"
+	PoolSnapshot   EventKind = "pool-snapshot"
+	Checkpoint     EventKind = "checkpoint"
+	HandoffApplied EventKind = "handoff-applied"
 )
 
 type Event struct {
@@ -37,6 +39,7 @@ type Event struct {
 	At       time.Time       `json:"at"`
 	Lease    *leases.Lease   `json:"lease,omitempty"`
 	Pools    *pools.Snapshot `json:"pools,omitempty"`
+	Handoff  *handoff.Plan   `json:"handoff,omitempty"`
 	Note     string          `json:"note,omitempty"`
 }
 
@@ -53,6 +56,13 @@ func (e Event) Validate() error {
 			return errors.New("journal: lease event has no lease")
 		}
 		if err := e.Lease.Validate(); err != nil {
+			return err
+		}
+	case HandoffApplied:
+		if e.Handoff == nil {
+			return errors.New("journal: handoff event has no plan")
+		}
+		if err := e.Handoff.Validate(); err != nil {
 			return err
 		}
 	case PoolSnapshot:

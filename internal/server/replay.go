@@ -5,6 +5,7 @@ import (
 	"sort"
 	"time"
 
+	"leasecanvas/internal/handoff"
 	"leasecanvas/internal/journal"
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
@@ -17,6 +18,7 @@ type ReplayResult struct {
 	Applied      int             `json:"applied"`
 	Ignored      int             `json:"ignored"`
 	Leases       leases.Snapshot `json:"leases"`
+	Handoffs     []handoff.Plan  `json:"handoffs"`
 	Pools        pools.Snapshot  `json:"pools"`
 	Problems     []string        `json:"problems,omitempty"`
 }
@@ -34,6 +36,7 @@ func ReplayOffline(cfg pools.Config, base *journal.Snapshot, events []journal.Ev
 		return ReplayResult{}, err
 	}
 	store := leases.NewStore()
+	plans := handoff.NewRegistry()
 	result := ReplayResult{At: at}
 	if base != nil {
 		if base.Pools.Generation != cfg.Generation {
@@ -70,6 +73,16 @@ func ReplayOffline(cfg pools.Config, base *journal.Snapshot, events []journal.Ev
 				continue
 			}
 			result.Applied++
+		case journal.HandoffApplied:
+			if event.Handoff == nil {
+				result.Problems = append(result.Problems, fmt.Sprintf("event %d has no handoff plan", event.Sequence))
+				continue
+			}
+			if err := plans.Apply(*event.Handoff); err != nil {
+				result.Problems = append(result.Problems, fmt.Sprintf("event %d: %v", event.Sequence, err))
+				continue
+			}
+			result.Applied++
 		case journal.PoolSnapshot:
 			result.Ignored++
 		default:
@@ -84,7 +97,23 @@ func ReplayOffline(cfg pools.Config, base *journal.Snapshot, events []journal.Ev
 		}
 	}
 	result.Leases = store.Snapshot()
+	result.Handoffs = plans.List()
 	result.Pools = pm.Snapshot()
+	for _, p := range plans.List() {
+		if !p.LiveAt(at) {
+			continue
+		}
+		if l, ok := store.ByResource(p.PoolID, p.Resource); ok && l.Occupies(at) {
+			switch {
+			case l.Identity == p.To && !p.PastDeadline(at):
+				result.Problems = append(result.Problems, fmt.Sprintf("handoff %s recipient occupies resource before deadline", p.ID))
+			case l.Identity == p.From && l.ExpiresAt.After(p.Deadline):
+				result.Problems = append(result.Problems, fmt.Sprintf("handoff %s donor expiry crosses deadline", p.ID))
+			case l.Identity != p.To && l.Identity != p.From:
+				result.Problems = append(result.Problems, fmt.Sprintf("handoff %s resource held by third party", p.ID))
+			}
+		}
+	}
 	sort.Strings(result.Problems)
 	if err := store.CheckInvariants(at); err != nil {
 		result.Problems = append(result.Problems, err.Error())

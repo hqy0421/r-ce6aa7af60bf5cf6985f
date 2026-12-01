@@ -13,6 +13,7 @@ import (
 	"sort"
 	"time"
 
+	"leasecanvas/internal/handoff"
 	"leasecanvas/internal/leases"
 	"leasecanvas/internal/pools"
 )
@@ -24,6 +25,7 @@ type Snapshot struct {
 	CreatedAt    time.Time       `json:"created_at"`
 	LastSequence uint64          `json:"last_sequence"`
 	Leases       leases.Snapshot `json:"leases"`
+	Handoffs     []handoff.Plan  `json:"handoffs,omitempty"`
 	Pools        pools.Snapshot  `json:"pools"`
 }
 
@@ -43,6 +45,15 @@ func (s Snapshot) Validate() error {
 			return fmt.Errorf("journal: snapshot repeats lease %s", l.ID)
 		}
 		seen[l.ID] = struct{}{}
+	}
+	plans := handoff.NewRegistry()
+	for _, p := range s.Handoffs {
+		if err := p.Validate(); err != nil {
+			return fmt.Errorf("journal: snapshot handoff %s: %w", p.ID, err)
+		}
+		if err := plans.Apply(p); err != nil {
+			return fmt.Errorf("journal: snapshot handoff %s: %w", p.ID, err)
+		}
 	}
 	return nil
 }
